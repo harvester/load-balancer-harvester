@@ -11,6 +11,8 @@ import (
 
 	ctlcorev1 "github.com/rancher/wrangler/v3/pkg/generated/controllers/core/v1"
 	"github.com/sirupsen/logrus"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/client-go/tools/cache"
 
 	lbv1 "github.com/harvester/harvester-load-balancer/pkg/apis/loadbalancer.harvesterhci.io/v1beta1"
 	"github.com/harvester/harvester-load-balancer/pkg/config"
@@ -20,6 +22,7 @@ import (
 	ctllbv1 "github.com/harvester/harvester-load-balancer/pkg/generated/controllers/loadbalancer.harvesterhci.io/v1beta1"
 	"github.com/harvester/harvester-load-balancer/pkg/ipam"
 	lbpkg "github.com/harvester/harvester-load-balancer/pkg/lb"
+	"github.com/harvester/harvester-load-balancer/pkg/lb/servicelb"
 	"github.com/harvester/harvester-load-balancer/pkg/utils"
 )
 
@@ -88,7 +91,29 @@ func Register(ctx context.Context, management *config.Management) error {
 	lbc.OnChange(ctx, controllerName, handler.OnChange)
 	lbc.OnRemove(ctx, controllerName, handler.OnRemove)
 
+	// recreate a deleted Service or EndpointSlice of an LB on the next reconcile
+	onDelete := enqueueLBOnDelete(lbc)
+	if _, err := services.Informer().AddEventHandler(onDelete); err != nil {
+		return err
+	}
+	if _, err := endpointSlices.Informer().AddEventHandler(onDelete); err != nil {
+		return err
+	}
+
 	return nil
+}
+
+// enqueueLBOnDelete enqueues the LB that created a deleted Service or EndpointSlice; both have the LB's namespace and name.
+// Updates are not handled: the reconcile itself writes both objects, so watching updates could loop.
+func enqueueLBOnDelete(lbc ctllbv1.LoadBalancerController) cache.ResourceEventHandlerFuncs {
+	return cache.ResourceEventHandlerFuncs{DeleteFunc: func(obj interface{}) {
+		if tombstone, ok := obj.(cache.DeletedFinalStateUnknown); ok {
+			obj = tombstone.Obj
+		}
+		if o, ok := obj.(metav1.Object); ok && o.GetLabels()[servicelb.KeyLabel] == utils.ValueTrue {
+			lbc.Enqueue(o.GetNamespace(), o.GetName())
+		}
+	}}
 }
 
 func (h *Handler) OnChange(_ string, lb *lbv1.LoadBalancer) (*lbv1.LoadBalancer, error) {
