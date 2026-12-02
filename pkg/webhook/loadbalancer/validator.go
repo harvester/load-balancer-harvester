@@ -2,15 +2,20 @@ package loadbalancer
 
 import (
 	"fmt"
+	"strings"
 
 	"github.com/harvester/webhook/pkg/server/admission"
 	"github.com/sirupsen/logrus"
 	admissionregv1 "k8s.io/api/admissionregistration/v1"
 	corev1 "k8s.io/api/core/v1"
+	apivalidation "k8s.io/apimachinery/pkg/api/validation"
+	metav1validation "k8s.io/apimachinery/pkg/apis/meta/v1/validation"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/util/validation/field"
 
 	lbv1 "github.com/harvester/harvester-load-balancer/pkg/apis/loadbalancer.harvesterhci.io/v1beta1"
 	ctlkubevirtv1 "github.com/harvester/harvester-load-balancer/pkg/generated/controllers/kubevirt.io/v1"
+	"github.com/harvester/harvester-load-balancer/pkg/lb/servicelb"
 	"github.com/harvester/harvester-load-balancer/pkg/utils"
 )
 
@@ -41,6 +46,10 @@ func (v *validator) Create(_ *admission.Request, newObj runtime.Object) error {
 
 	if err := checkHealthyCheck(lb); err != nil {
 		return fmt.Errorf("create loadbalancer %s/%s failed with healthyCheck: %w", lb.Namespace, lb.Name, err)
+	}
+
+	if err := checkServiceTemplate(lb); err != nil {
+		return fmt.Errorf("create loadbalancer %s/%s failed: %w", lb.Namespace, lb.Name, err)
 	}
 
 	// when a guest-cluster is on remove, Harvester controller deletes all its LBs automatically
@@ -75,6 +84,10 @@ func (v *validator) Update(_ *admission.Request, oldObj, newObj runtime.Object) 
 	}
 
 	if err := checkWorkloadType(oldLb, lb); err != nil {
+		return fmt.Errorf("update loadbalancer %s/%s failed: %w", lb.Namespace, lb.Name, err)
+	}
+
+	if err := checkServiceTemplate(lb); err != nil {
 		return fmt.Errorf("update loadbalancer %s/%s failed: %w", lb.Namespace, lb.Name, err)
 	}
 
@@ -187,6 +200,33 @@ func checkHealthyCheck(lb *lbv1.LoadBalancer) error {
 	}
 
 	return nil
+}
+
+// serviceTemplate is set on the Service of a VM type LB, a cluster type LB has no Service on Harvester
+func checkServiceTemplate(lb *lbv1.LoadBalancer) error {
+	t := lb.Spec.ServiceTemplate
+	if t == nil {
+		return nil
+	}
+	if lb.Spec.WorkloadType == lbv1.Cluster {
+		return fmt.Errorf("serviceTemplate can only be set on a VM type loadbalancer")
+	}
+
+	path := field.NewPath("spec", "serviceTemplate")
+	errs := metav1validation.ValidateLabels(t.Labels, path.Child("labels"))
+	errs = append(errs, apivalidation.ValidateAnnotations(t.Annotations, path.Child("annotations"))...)
+	reserved := "the key prefixes " + strings.Join(servicelb.ReservedKeyPrefixes, ", ") + " are reserved"
+	for k := range t.Labels {
+		if servicelb.IsReservedKey(k) {
+			errs = append(errs, field.Forbidden(path.Child("labels").Key(k), reserved))
+		}
+	}
+	for k := range t.Annotations {
+		if servicelb.IsReservedKey(k) {
+			errs = append(errs, field.Forbidden(path.Child("annotations").Key(k), reserved))
+		}
+	}
+	return errs.ToAggregate()
 }
 
 // change the IPAM may cause IP leaking

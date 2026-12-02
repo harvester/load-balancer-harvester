@@ -773,3 +773,142 @@ func Test_BlockNewLBWhenGuestClusterIsOnRemove(t *testing.T) {
 		}
 	}
 }
+
+func TestCheckServiceTemplate(t *testing.T) {
+	tests := []struct {
+		name         string
+		workloadType lbv1.WorkloadType
+		template     *lbv1.ServiceTemplate
+		errorKey     string // empty: no error expected
+	}{
+		{
+			name:         "VM type without template",
+			workloadType: lbv1.VM,
+		},
+		{
+			name:         "VM type with valid labels and annotations",
+			workloadType: lbv1.VM,
+			template: &lbv1.ServiceTemplate{
+				Labels:      map[string]string{"app": "web", "example.com/team": "a"},
+				Annotations: map[string]string{"external-dns.kubernetes.io/hostname": "a.example.com", "external-dns.kubernetes.io/ttl": "60"},
+			},
+		},
+		{
+			name:     "empty workload type defaults to VM and accepts a valid template",
+			template: &lbv1.ServiceTemplate{Annotations: map[string]string{"external-dns.kubernetes.io/hostname": "a.example.com"}},
+		},
+		{
+			name:         "invalid label key",
+			workloadType: lbv1.VM,
+			template:     &lbv1.ServiceTemplate{Labels: map[string]string{"-app": "web"}},
+			errorKey:     "spec.serviceTemplate.labels: Invalid value",
+		},
+		{
+			name:         "invalid label value",
+			workloadType: lbv1.VM,
+			template:     &lbv1.ServiceTemplate{Labels: map[string]string{"app": "web server"}},
+			errorKey:     "spec.serviceTemplate.labels: Invalid value",
+		},
+		{
+			name:         "invalid annotation key",
+			workloadType: lbv1.VM,
+			template:     &lbv1.ServiceTemplate{Annotations: map[string]string{"external dns/hostname": "a.example.com"}},
+			errorKey:     "spec.serviceTemplate.annotations: Invalid value",
+		},
+		{
+			name:         "annotations too long",
+			workloadType: lbv1.VM,
+			template:     &lbv1.ServiceTemplate{Annotations: map[string]string{"example.com/data": strings.Repeat("a", 256*1024)}},
+			errorKey:     "spec.serviceTemplate.annotations: Too long",
+		},
+		{
+			name:         "reserved label loadbalancer.harvesterhci.io/",
+			workloadType: lbv1.VM,
+			template:     &lbv1.ServiceTemplate{Labels: map[string]string{"loadbalancer.harvesterhci.io/servicelb": "false"}},
+			errorKey:     "spec.serviceTemplate.labels[loadbalancer.harvesterhci.io/servicelb]: Forbidden",
+		},
+		{
+			name:         "reserved label kube-vip.io/",
+			workloadType: lbv1.VM,
+			template:     &lbv1.ServiceTemplate{Labels: map[string]string{"kube-vip.io/ignore": "true"}},
+			errorKey:     "spec.serviceTemplate.labels[kube-vip.io/ignore]: Forbidden",
+		},
+		{
+			name:         "reserved label ovn.kubernetes.io/",
+			workloadType: lbv1.VM,
+			template:     &lbv1.ServiceTemplate{Labels: map[string]string{"ovn.kubernetes.io/vpc": "vpc1"}},
+			errorKey:     "spec.serviceTemplate.labels[ovn.kubernetes.io/vpc]: Forbidden",
+		},
+		{
+			name:         "reserved annotation loadbalancer.harvesterhci.io/",
+			workloadType: lbv1.VM,
+			template:     &lbv1.ServiceTemplate{Annotations: map[string]string{"loadbalancer.harvesterhci.io/namespace": "default"}},
+			errorKey:     "spec.serviceTemplate.annotations[loadbalancer.harvesterhci.io/namespace]: Forbidden",
+		},
+		{
+			name:         "reserved annotation kube-vip.io/",
+			workloadType: lbv1.VM,
+			template:     &lbv1.ServiceTemplate{Annotations: map[string]string{"kube-vip.io/loadbalancerIPs": "10.0.0.9"}},
+			errorKey:     "spec.serviceTemplate.annotations[kube-vip.io/loadbalancerIPs]: Forbidden",
+		},
+		{
+			name:         "reserved annotation ovn.kubernetes.io/",
+			workloadType: lbv1.VM,
+			template:     &lbv1.ServiceTemplate{Annotations: map[string]string{"ovn.kubernetes.io/vpc": "vpc1"}},
+			errorKey:     "spec.serviceTemplate.annotations[ovn.kubernetes.io/vpc]: Forbidden",
+		},
+		{
+			name:         "reserved annotation prefix in another case",
+			workloadType: lbv1.VM,
+			template:     &lbv1.ServiceTemplate{Annotations: map[string]string{"Kube-VIP.io/loadbalancerIPs": "10.0.0.9"}},
+			errorKey:     "spec.serviceTemplate.annotations[Kube-VIP.io/loadbalancerIPs]: Forbidden",
+		},
+		{
+			name:         "cluster type with labels",
+			workloadType: lbv1.Cluster,
+			template:     &lbv1.ServiceTemplate{Labels: map[string]string{"app": "web"}},
+			errorKey:     "serviceTemplate can only be set on a VM type loadbalancer",
+		},
+		{
+			name:         "cluster type with annotations",
+			workloadType: lbv1.Cluster,
+			template:     &lbv1.ServiceTemplate{Annotations: map[string]string{"external-dns.kubernetes.io/hostname": "a.example.com"}},
+			errorKey:     "serviceTemplate can only be set on a VM type loadbalancer",
+		},
+		{
+			name:         "cluster type with an empty template",
+			workloadType: lbv1.Cluster,
+			template:     &lbv1.ServiceTemplate{},
+			errorKey:     "serviceTemplate can only be set on a VM type loadbalancer",
+		},
+		{
+			name:         "cluster type without template",
+			workloadType: lbv1.Cluster,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			oldLb := &lbv1.LoadBalancer{
+				ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: "lb1"},
+				Spec: lbv1.LoadBalancerSpec{
+					WorkloadType: tt.workloadType,
+					Listeners:    []lbv1.Listener{{Name: "a", Port: 80, BackendPort: 80, Protocol: corev1.ProtocolTCP}},
+				},
+			}
+			lb := oldLb.DeepCopy()
+			lb.Spec.ServiceTemplate = tt.template
+			v := &validator{}
+
+			for op, err := range map[string]error{"create": v.Create(nil, lb), "update": v.Update(nil, oldLb, lb)} {
+				if tt.errorKey == "" {
+					if err != nil {
+						t.Errorf("%s: unexpected error: %v", op, err)
+					}
+				} else if err == nil || !strings.Contains(err.Error(), tt.errorKey) {
+					t.Errorf("%s: got error %v, expected an error with %q", op, err, tt.errorKey)
+				}
+			}
+		})
+	}
+}
