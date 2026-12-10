@@ -569,8 +569,38 @@ func constructService(cur *corev1.Service, lb *lbv1.LoadBalancer) *corev1.Servic
 		ports = append(ports, port)
 	}
 	svc.Spec.Ports = ports
+	if t := lb.Spec.ServiceTemplate; t != nil {
+		svc.Labels = ensureKeys(svc.Labels, t.Labels)
+		svc.Annotations = ensureKeys(svc.Annotations, t.Annotations)
+	}
 
 	return svc
+}
+
+// ReservedKeyPrefixes are the label and annotation key prefixes that serviceTemplate cannot set on the Service:
+// the keys of this controller, kube-vip.io/loadbalancerIPs that would bypass the IPAM, and ovn.kubernetes.io/vpc
+// that makes Kube-OVN pick the VPC load balancer.
+var ReservedKeyPrefixes = []string{loadbalancer.GroupName + "/", "kube-vip.io/", "ovn.kubernetes.io/"}
+
+func IsReservedKey(key string) bool {
+	key = strings.ToLower(key)
+	return slices.ContainsFunc(ReservedKeyPrefixes, func(prefix string) bool { return strings.HasPrefix(key, prefix) })
+}
+
+// ensureKeys sets the keys of src on dst and never removes keys from dst. dst is allocated only when a key is set,
+// so that a nil map stays nil and ensureService does not update the Service in a loop.
+func ensureKeys(dst, src map[string]string) map[string]string {
+	for k, v := range src {
+		// the webhook rejects reserved keys, skip them here too so that the servicelb label is never overridden
+		if IsReservedKey(k) {
+			continue
+		}
+		if dst == nil {
+			dst = make(map[string]string, len(src))
+		}
+		dst[k] = v
+	}
+	return dst
 }
 
 const dummyEndpointIPv4Address = "10.52.0.255"

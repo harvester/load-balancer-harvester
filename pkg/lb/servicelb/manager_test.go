@@ -1,6 +1,7 @@
 package servicelb
 
 import (
+	"reflect"
 	"testing"
 
 	corev1 "k8s.io/api/core/v1"
@@ -356,6 +357,113 @@ func TestEnsureDummyEndpointsliceIfNotExist(t *testing.T) {
 			}
 			if tt.expectUpdated && len(updateActions) != 1 {
 				t.Fatalf("expected 1 'update' API action, got %d", len(updateActions))
+			}
+		})
+	}
+}
+
+func TestConstructServiceTemplate(t *testing.T) {
+	const (
+		hostname = "external-dns.kubernetes.io/hostname"
+		ttl      = "external-dns.kubernetes.io/ttl"
+		vipHost  = "kube-vip.io/vipHost"
+		lbIPs    = "kube-vip.io/loadbalancerIPs"
+		vpc      = "ovn.kubernetes.io/vpc"
+		team     = "example.com/team"
+	)
+	service := func(labels, annotations map[string]string) *corev1.Service {
+		return &corev1.Service{ObjectMeta: metav1.ObjectMeta{Namespace: testNamespace, Name: testLBName, Labels: labels, Annotations: annotations}}
+	}
+
+	tests := []struct {
+		name                string
+		template            *lbv1.ServiceTemplate
+		cur                 *corev1.Service // nil: the Service is created
+		expectedLabels      map[string]string
+		expectedAnnotations map[string]string
+	}{
+		{
+			name:                "create: no template keeps the servicelb label only and nil annotations",
+			expectedLabels:      map[string]string{KeyLabel: "true"},
+			expectedAnnotations: nil,
+		},
+		{
+			name:                "create: empty template keeps nil annotations",
+			template:            &lbv1.ServiceTemplate{Labels: map[string]string{}, Annotations: map[string]string{}},
+			expectedLabels:      map[string]string{KeyLabel: "true"},
+			expectedAnnotations: nil,
+		},
+		{
+			name:                "create: set the template labels and annotations",
+			template:            &lbv1.ServiceTemplate{Labels: map[string]string{team: "a"}, Annotations: map[string]string{hostname: "a.example.com", ttl: "60"}},
+			expectedLabels:      map[string]string{KeyLabel: "true", team: "a"},
+			expectedAnnotations: map[string]string{hostname: "a.example.com", ttl: "60"},
+		},
+		{
+			name:                "update: no template keeps nil labels and annotations",
+			cur:                 service(nil, nil),
+			expectedLabels:      nil,
+			expectedAnnotations: nil,
+		},
+		{
+			name:                "update: add the template keys and keep the unrelated ones",
+			template:            &lbv1.ServiceTemplate{Labels: map[string]string{team: "a"}, Annotations: map[string]string{hostname: "a.example.com"}},
+			cur:                 service(map[string]string{KeyLabel: "true", "app": "web"}, map[string]string{vipHost: "node1", vpc: "vpc1"}),
+			expectedLabels:      map[string]string{KeyLabel: "true", "app": "web", team: "a"},
+			expectedAnnotations: map[string]string{vipHost: "node1", vpc: "vpc1", hostname: "a.example.com"},
+		},
+		{
+			name:                "update: allocate nil maps of the Service when the template has keys",
+			template:            &lbv1.ServiceTemplate{Labels: map[string]string{team: "a"}, Annotations: map[string]string{hostname: "a.example.com"}},
+			cur:                 service(nil, nil),
+			expectedLabels:      map[string]string{team: "a"},
+			expectedAnnotations: map[string]string{hostname: "a.example.com"},
+		},
+		{
+			name:                "update: the template value wins over the Service value",
+			template:            &lbv1.ServiceTemplate{Labels: map[string]string{team: "b"}, Annotations: map[string]string{hostname: "new.example.com"}},
+			cur:                 service(map[string]string{KeyLabel: "true", team: "a"}, map[string]string{hostname: "old.example.com"}),
+			expectedLabels:      map[string]string{KeyLabel: "true", team: "b"},
+			expectedAnnotations: map[string]string{hostname: "new.example.com"},
+		},
+		{
+			name:                "update: a key removed from the template stays on the Service",
+			template:            &lbv1.ServiceTemplate{Annotations: map[string]string{hostname: "a.example.com"}},
+			cur:                 service(map[string]string{KeyLabel: "true", team: "a"}, map[string]string{hostname: "a.example.com", ttl: "60"}),
+			expectedLabels:      map[string]string{KeyLabel: "true", team: "a"},
+			expectedAnnotations: map[string]string{hostname: "a.example.com", ttl: "60"},
+		},
+		{
+			name:                "create: reserved keys are skipped and the servicelb label is not overridden",
+			template:            &lbv1.ServiceTemplate{Labels: map[string]string{KeyLabel: "false"}, Annotations: map[string]string{lbIPs: "10.0.0.9", vpc: "vpc1", KeyLabel: "x"}},
+			expectedLabels:      map[string]string{KeyLabel: "true"},
+			expectedAnnotations: nil,
+		},
+		{
+			name:                "update: reserved keys are skipped and the Service values are kept",
+			template:            &lbv1.ServiceTemplate{Labels: map[string]string{KeyLabel: "false", team: "a"}, Annotations: map[string]string{vipHost: "node2"}},
+			cur:                 service(map[string]string{KeyLabel: "true"}, map[string]string{vipHost: "node1"}),
+			expectedLabels:      map[string]string{KeyLabel: "true", team: "a"},
+			expectedAnnotations: map[string]string{vipHost: "node1"},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			lb := &lbv1.LoadBalancer{
+				ObjectMeta: metav1.ObjectMeta{Namespace: testNamespace, Name: testLBName},
+				Spec:       lbv1.LoadBalancerSpec{ServiceTemplate: tt.template},
+			}
+			svc := constructService(tt.cur, lb)
+			if !reflect.DeepEqual(svc.Labels, tt.expectedLabels) {
+				t.Errorf("labels: got %v, expected %v", svc.Labels, tt.expectedLabels)
+			}
+			if !reflect.DeepEqual(svc.Annotations, tt.expectedAnnotations) {
+				t.Errorf("annotations: got %v, expected %v", svc.Annotations, tt.expectedAnnotations)
+			}
+			// ensureService updates the Service whenever this result differs from the cached one
+			if again := constructService(svc.DeepCopy(), lb); !reflect.DeepEqual(again, svc) {
+				t.Errorf("second reconcile changed the Service: got %v %v, expected %v %v", again.Labels, again.Annotations, svc.Labels, svc.Annotations)
 			}
 		})
 	}
