@@ -37,6 +37,21 @@ type LoadBalancerSpec struct {
 	BackendServerSelector map[string][]string `json:"backendServerSelector,omitempty"`
 	// +optional
 	HealthCheck *HealthCheck `json:"healthCheck,omitempty"`
+	// ServiceTemplate holds labels and annotations that the controller sets on the Service of a VM type LB.
+	// A template value replaces the Service value of the same key. Keys with the prefixes
+	// loadbalancer.harvesterhci.io/, kube-vip.io/ and ovn.kubernetes.io/ are rejected.
+	// The keys are only added or updated, never removed: a key removed from the template stays on the
+	// Service until it is removed from the Service or the LB is recreated.
+	// +optional
+	ServiceTemplate *ServiceTemplate `json:"serviceTemplate,omitempty"`
+}
+
+// ServiceTemplate holds the labels and annotations to set on the Service of a VM type LB.
+type ServiceTemplate struct {
+	// +optional
+	Labels map[string]string `json:"labels,omitempty"`
+	// +optional
+	Annotations map[string]string `json:"annotations,omitempty"`
 }
 
 type LoadBalancerStatus struct {

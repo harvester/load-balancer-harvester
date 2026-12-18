@@ -232,6 +232,23 @@ spec:
                   - protocol
                   type: object
                 type: array
+              serviceTemplate:
+                description: |-
+                  ServiceTemplate holds labels and annotations that the controller sets on the Service of a VM type LB.
+                  A template value replaces the Service value of the same key. Keys with the prefixes
+                  loadbalancer.harvesterhci.io/, kube-vip.io/ and ovn.kubernetes.io/ are rejected.
+                  The keys are only added or updated, never removed: a key removed from the template stays on the
+                  Service until it is removed from the Service or the LB is recreated.
+                properties:
+                  annotations:
+                    additionalProperties:
+                      type: string
+                    type: object
+                  labels:
+                    additionalProperties:
+                      type: string
+                    type: object
+                type: object
               workloadType:
                 enum:
                 - vm
